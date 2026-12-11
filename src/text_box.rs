@@ -41,6 +41,19 @@ use std::{
 
 use crate::{LINE_NUMBER_CACHE, SWASH_CACHE, line_number::LineNumberKey};
 
+/// gr08: FastWheel (gr08-shell's components/FastWheel.qml, as our iced's
+/// `Scrollable::gr08_fast_wheel`): the glide's time constant, a wheel
+/// notch in pixels, the burst window and its boost.
+const FW_TAU: f32 = 0.0279;
+const FW_NOTCH: f32 = 280.0;
+const FW_BURST: Duration = Duration::from_millis(140);
+const FW_BOOST_MAX: f32 = 1.5;
+
+/// gr08: FastWheel's touchpad gain for a delta of `px` pixels.
+fn fw_pad_gain(px: f32) -> f32 {
+    (3.0 + 0.08 * px.abs()).min(4.0)
+}
+
 pub struct TextBox<'a, Message> {
     editor: &'a Mutex<ViEditor<'static, 'static>>,
     metrics: Metrics,
@@ -1054,6 +1067,48 @@ where
             shell.publish(on_focus.clone());
         }
 
+        // gr08: FastWheel. A key or a click drops what the wheel still had
+        // to glide (the cursor may move the view); otherwise it is eased off
+        // on every frame, and stops at either end of the text.
+        if matches!(
+            event,
+            Event::Keyboard(KeyEvent::KeyPressed { .. })
+                | Event::Mouse(MouseEvent::ButtonPressed(_))
+        ) {
+            state.fw_pending = 0.0;
+            state.fw_tick = None;
+        }
+        if let Event::Window(WindowEvent::RedrawRequested(now)) = event
+            && state.fw_pending != 0.0
+        {
+            let dt = state
+                .fw_tick
+                .map(|t| now.saturating_duration_since(t).as_secs_f32())
+                .unwrap_or(1.0 / 60.0)
+                .clamp(0.0, 0.05);
+            state.fw_tick = Some(*now);
+            let rest = state.fw_pending;
+            let k = 1.0 - (-dt / FW_TAU).exp();
+            let step = if (rest - rest * k).abs() < 0.5 { rest } else { rest * k };
+            state.fw_pending -= step;
+            let moved = editor.with_buffer_mut(|buffer| {
+                buffer.shape_until_scroll(false);
+                let before = buffer.scroll();
+                let mut scroll = before;
+                scroll.vertical += step;
+                buffer.set_scroll(scroll);
+                buffer.shape_until_scroll(false);
+                let after = buffer.scroll();
+                if step > 0.0 { after > before } else { after < before }
+            });
+            if moved && state.fw_pending != 0.0 {
+                shell.request_redraw();
+            } else {
+                state.fw_pending = 0.0;
+                state.fw_tick = None;
+            }
+        }
+
         match event {
             Event::Keyboard(KeyEvent::KeyPressed {
                 modified_key: Key::Named(key),
@@ -1375,17 +1430,32 @@ where
             }
             Event::Mouse(MouseEvent::WheelScrolled { delta }) => {
                 if let Some(_p) = cursor_position.position_in(layout.bounds()) {
-                    let (mut x, mut y) = match delta {
+                    // gr08: FastWheel vertically (a 280 px notch, grown
+                    // in a quick burst; the touchpad's pixels three to four
+                    // times), gliding from the next frame (see above).
+                    // Sideways as before: four lines a notch, the pixels x4.
+                    let (x, y) = match delta {
                         ScrollDelta::Lines { x, y } => {
-                            //TODO: this adjustment is just a guess!
                             let metrics = editor.with_buffer(|buffer| buffer.metrics());
-                            (-x * metrics.line_height, -y * metrics.line_height)
+                            let now = Instant::now();
+                            state.fw_boost = match state.fw_notch_at {
+                                Some(at) if now.saturating_duration_since(at) < FW_BURST => {
+                                    (state.fw_boost + 0.1).min(FW_BOOST_MAX)
+                                }
+                                _ => 1.0,
+                            };
+                            state.fw_notch_at = Some(now);
+                            (-x * metrics.line_height * 4.0, -y * FW_NOTCH * state.fw_boost)
                         }
-                        ScrollDelta::Pixels { x, y } => (-x, -y),
+                        ScrollDelta::Pixels { x, y } => (-x * 4.0, -y * fw_pad_gain(*y)),
                     };
-                    x *= 4.0;
-                    y *= 4.0;
-                    editor.action(Action::Scroll { pixels: y });
+                    if y != 0.0 {
+                        state.fw_pending += y;
+                        if state.fw_tick.is_none() {
+                            state.fw_tick = Some(Instant::now());
+                        }
+                        shell.request_redraw();
+                    }
                     editor.with_buffer_mut(|buffer| {
                         //TODO: store this in state?
                         let mut max_line_width = 0.0;
@@ -1464,6 +1534,12 @@ pub struct State {
     shift_anchor: Mutex<Option<Cursor>>,
     caret_position: (i32, i32),
     preedit: Option<Preedit>,
+    /// gr08: FastWheel: the scroll still to glide and its last frame, the
+    /// last notch and the boost of its burst.
+    fw_pending: f32,
+    fw_tick: Option<Instant>,
+    fw_notch_at: Option<Instant>,
+    fw_boost: f32,
 }
 
 impl State {
@@ -1483,6 +1559,10 @@ impl State {
             shift_anchor: Mutex::new(None),
             caret_position: (0, 0),
             preedit: None,
+            fw_pending: 0.0,
+            fw_tick: None,
+            fw_notch_at: None,
+            fw_boost: 1.0,
         }
     }
 }
