@@ -1084,11 +1084,13 @@ where
                     motion_modifiers(&mut editor, Motion::End, *modifiers);
                     shell.capture_event();
                 }
-                Named::PageUp => {
+                // Ctrl+PageUp is left to the app (switching tabs).
+                Named::PageUp if !modifiers.control() => {
                     motion_modifiers(&mut editor, Motion::PageUp, *modifiers);
                     shell.capture_event();
                 }
-                Named::PageDown => {
+                // Ctrl+PageDown is left to the app (switching tabs).
+                Named::PageDown if !modifiers.control() => {
                     motion_modifiers(&mut editor, Motion::PageDown, *modifiers);
                     shell.capture_event();
                 }
