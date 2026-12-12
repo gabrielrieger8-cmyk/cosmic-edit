@@ -67,6 +67,12 @@ pub struct TextBox<'a, Message> {
     on_context_menu: Option<Box<dyn Fn(bool) -> Message + 'a>>,
     highlight_current_line: bool,
     line_numbers: bool,
+    /// gr08: Tab inserts a tab character and indents with tabs.
+    hard_tabs: bool,
+    /// gr08: find matches, painted under the text, and the current one.
+    find_matches: &'a [(Cursor, Cursor)],
+    find_current: Option<(Cursor, Cursor)>,
+    find_colors: (cosmic_text::Color, cosmic_text::Color),
 }
 
 impl<'a, Message> TextBox<'a, Message>
@@ -87,7 +93,33 @@ where
             on_context_menu: None,
             highlight_current_line: false,
             line_numbers: false,
+            hard_tabs: false,
+            find_matches: &[],
+            find_current: None,
+            find_colors: (cosmic_text::Color::rgba(0, 0, 0, 0), cosmic_text::Color::rgba(0, 0, 0, 0)),
         }
+    }
+
+    /// gr08: Tab inserts `\t` and indents selected lines with tabs, as the
+    /// GNOME Text Editor and TextEdit do (upstream indents with spaces).
+    pub fn hard_tabs(mut self) -> Self {
+        self.hard_tabs = true;
+        self
+    }
+
+    /// gr08: paints `matches` in `others` and `current` in `current_color`,
+    /// over the selection and under the text.
+    pub fn find_matches(
+        mut self,
+        matches: &'a [(Cursor, Cursor)],
+        current: Option<(Cursor, Cursor)>,
+        others: cosmic_text::Color,
+        current_color: cosmic_text::Color,
+    ) -> Self {
+        self.find_matches = matches;
+        self.find_current = current;
+        self.find_colors = (others, current_color);
+        self
     }
 
     pub fn id(mut self, id: Id) -> Self {
@@ -778,8 +810,59 @@ where
                         });
                     }
 
+                    // gr08: find matches under the selection.
+                    fn paint_range(
+                        editor: &ViEditor<'static, 'static>,
+                        custom_renderer: &mut CustomRenderer<'_>,
+                        (start, end): (Cursor, Cursor),
+                        color: cosmic_text::Color,
+                        line_height: f32,
+                    ) {
+                        editor.with_buffer(|buffer| {
+                            for run in buffer.layout_runs() {
+                                if run.line_i < start.line || run.line_i > end.line {
+                                    continue;
+                                }
+                                for (x, w) in run.highlight(start, end) {
+                                    custom_renderer.rectangle(
+                                        x as i32,
+                                        run.line_top as i32,
+                                        w.max(1.0) as u32,
+                                        line_height as u32,
+                                        color,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    for range in self.find_matches {
+                        paint_range(&editor, &mut custom_renderer, *range, self.find_colors.0, metrics.line_height);
+                    }
+
                     // Draw editor selection, cursor, etc.
                     editor.render(&mut custom_renderer);
+
+                    // gr08: the current match over the selection, still under
+                    // the text; the overwrite caret as a block on the next
+                    // character.
+                    if let Some(range) = self.find_current {
+                        paint_range(&editor, &mut custom_renderer, range, self.find_colors.1, metrics.line_height);
+                    }
+                    if state.overwrite && state.is_focused && editor.selection() == Selection::None {
+                        let cursor = editor.cursor();
+                        let next = editor.with_buffer(|buffer| {
+                            let text = buffer.lines.get(cursor.line).map(|line| line.text()).unwrap_or("");
+                            text[cursor.index.min(text.len())..]
+                                .chars()
+                                .next()
+                                .map(|c| Cursor::new(cursor.line, cursor.index + c.len_utf8()))
+                        });
+                        if let Some(next) = next {
+                            let fg = editor.foreground_color();
+                            let block = cosmic_text::Color::rgba(fg.r(), fg.g(), fg.b(), 90);
+                            paint_range(&editor, &mut custom_renderer, (cursor, next), block, metrics.line_height);
+                        }
+                    }
 
                     // Draw editor text
                     match editor.buffer_ref() {
@@ -1060,6 +1143,89 @@ where
             }
         }
 
+        // gr08: puts the cursor at `target`, extending the selection with Shift.
+        fn jump(
+            editor: &mut BorrowedWithFontSystem<'_, ViEditor<'static, 'static>>,
+            target: Cursor,
+            shift: bool,
+        ) {
+            let cursor = editor.cursor();
+            if shift {
+                if editor.selection() == Selection::None {
+                    editor.set_selection(Selection::Normal(cursor));
+                }
+            } else {
+                editor.set_selection(Selection::None);
+            }
+            editor.set_cursor(target);
+        }
+
+        // gr08: Tab with hard tabs. No selection, or one inside a line: a tab
+        // character in its place. Over several lines: a tab before each.
+        // Shift: each line loses one leading tab, or up to a tab's width of
+        // spaces. One undo step either way.
+        fn hard_tab(editor: &mut BorrowedWithFontSystem<'_, ViEditor<'static, 'static>>, unindent: bool) {
+            let bounds = editor.selection_bounds();
+            let multi = bounds.is_some_and(|(s, e)| s.line != e.line);
+            if !unindent && !multi {
+                editor.action(Action::Insert('\t'));
+                return;
+            }
+            let cursor = editor.cursor();
+            let (first, last) = bounds.map_or((cursor.line, cursor.line), |(s, e)| {
+                // A selection ending at a line's start leaves that line alone.
+                (s.line, if e.index == 0 && e.line > s.line { e.line - 1 } else { e.line })
+            });
+            let width = usize::from(editor.tab_width()).max(1);
+            let anchor = match editor.selection() {
+                Selection::Normal(a) | Selection::Line(a) | Selection::Word(a) => Some(a),
+                Selection::None => None,
+            };
+            let mut shift_cursor = 0isize;
+            let mut shift_anchor = 0isize;
+            editor.start_change();
+            for line in first..=last {
+                if unindent {
+                    let cut = editor.with_buffer(|buffer| {
+                        let text = buffer.lines[line].text();
+                        if text.starts_with('\t') {
+                            1
+                        } else {
+                            text.bytes().take(width).take_while(|b| *b == b' ').count()
+                        }
+                    });
+                    if cut > 0 {
+                        editor.delete_range(Cursor::new(line, 0), Cursor::new(line, cut));
+                        if line == cursor.line {
+                            shift_cursor = -(cut.min(cursor.index) as isize);
+                        }
+                        if let Some(a) = anchor
+                            && line == a.line
+                        {
+                            shift_anchor = -(cut.min(a.index) as isize);
+                        }
+                    }
+                } else {
+                    editor.insert_at(Cursor::new(line, 0), "\t", None);
+                    if line == cursor.line && cursor.index > 0 {
+                        shift_cursor = 1;
+                    }
+                    if let Some(a) = anchor
+                        && line == a.line
+                        && a.index > 0
+                    {
+                        shift_anchor = 1;
+                    }
+                }
+            }
+            let moved = |c: Cursor, by: isize| Cursor::new(c.line, (c.index as isize + by).max(0) as usize);
+            editor.set_cursor(moved(cursor, shift_cursor));
+            if let Some(a) = anchor {
+                editor.set_selection(Selection::Normal(moved(a, shift_anchor)));
+            }
+            editor.finish_change();
+        }
+
         if let Some(on_focus) = self.on_focus.as_ref()
             && state.emit_focus
         {
@@ -1123,12 +1289,38 @@ where
                     motion_modifiers(&mut editor, Motion::Right, *modifiers);
                     shell.capture_event();
                 }
+                // gr08: Alt+Up/Down move lines: left to the app.
+                Named::ArrowUp | Named::ArrowDown if modifiers.alt() => {}
+                // gr08: Ctrl+Up to the start of the previous line, Ctrl+Down
+                // to the end of the next one (GTK's paragraph moves).
+                Named::ArrowUp | Named::ArrowDown if modifiers.control() => {
+                    let down = *key == Named::ArrowDown;
+                    let cursor = editor.cursor();
+                    let target = editor.with_buffer(|buffer| {
+                        let last = buffer.lines.len().saturating_sub(1);
+                        if down {
+                            let line = (cursor.line + 1).min(last);
+                            Cursor::new(line, buffer.lines[line].text().len())
+                        } else if cursor.index > 0 {
+                            Cursor::new(cursor.line, 0)
+                        } else {
+                            Cursor::new(cursor.line.saturating_sub(1), 0)
+                        }
+                    });
+                    jump(&mut editor, target, modifiers.shift());
+                    shell.capture_event();
+                }
                 Named::ArrowUp => {
                     motion_modifiers(&mut editor, Motion::Up, *modifiers);
                     shell.capture_event();
                 }
                 Named::ArrowDown => {
                     motion_modifiers(&mut editor, Motion::Down, *modifiers);
+                    shell.capture_event();
+                }
+                Named::Insert if modifiers.is_empty() => {
+                    state.overwrite = !state.overwrite;
+                    editor.set_redraw(true);
                     shell.capture_event();
                 }
                 Named::Home => {
@@ -1157,6 +1349,25 @@ where
                     editor.action(Action::Enter);
                     shell.capture_event();
                 }
+                // gr08: Ctrl+Shift+Backspace/Delete: to the start or the end
+                // of the line.
+                Named::Backspace | Named::Delete
+                    if modifiers.control()
+                        && modifiers.shift()
+                        && editor.selection() == Selection::None =>
+                {
+                    let back = *key == Named::Backspace;
+                    let cursor = editor.cursor();
+                    let len = editor.with_buffer(|buffer| buffer.lines[cursor.line].text().len());
+                    let edge = Cursor::new(cursor.line, if back { 0 } else { len });
+                    if edge != cursor {
+                        editor.set_selection(Selection::Normal(cursor));
+                        editor.set_cursor(edge);
+                    }
+                    editor.action(if back { Action::Backspace } else { Action::Delete });
+                    editor.set_redraw(true);
+                    shell.capture_event();
+                }
                 Named::Backspace => {
                     delete_modifiers(&mut editor, Motion::LeftWord, *modifiers);
                     editor.action(Action::Backspace);
@@ -1166,6 +1377,11 @@ where
                 Named::Delete => {
                     delete_modifiers(&mut editor, Motion::RightWord, *modifiers);
                     editor.action(Action::Delete);
+                    editor.set_redraw(true);
+                    shell.capture_event();
+                }
+                Named::Tab if self.hard_tabs && !modifiers.control() && !modifiers.alt() => {
+                    hard_tab(&mut editor, modifiers.shift());
                     editor.set_redraw(true);
                     shell.capture_event();
                 }
@@ -1189,6 +1405,19 @@ where
                 // Only parse keys when Super, Ctrl, and Alt are not pressed
                 if !state.modifiers.logo() && !state.modifiers.control() && !state.modifiers.alt() {
                     if !character.is_control() {
+                        // gr08: overwrite takes the next character (not a
+                        // line's end) along with the typed one.
+                        if state.overwrite && editor.selection() == Selection::None {
+                            let cursor = editor.cursor();
+                            let next = editor.with_buffer(|buffer| {
+                                let text = buffer.lines[cursor.line].text();
+                                text[cursor.index.min(text.len())..].chars().next().map(char::len_utf8)
+                            });
+                            if let Some(len) = next {
+                                editor.set_selection(Selection::Normal(cursor));
+                                editor.set_cursor(Cursor::new(cursor.line, cursor.index + len));
+                            }
+                        }
                         editor.action(Action::Insert(character));
                     }
                     shell.capture_event();
@@ -1540,6 +1769,8 @@ pub struct State {
     fw_tick: Option<Instant>,
     fw_notch_at: Option<Instant>,
     fw_boost: f32,
+    /// gr08: Insert toggles overwrite.
+    overwrite: bool,
 }
 
 impl State {
@@ -1563,6 +1794,7 @@ impl State {
             fw_tick: None,
             fw_notch_at: None,
             fw_boost: 1.0,
+            overwrite: false,
         }
     }
 }
