@@ -14,15 +14,46 @@ use std::{
 
 use crate::{Config, SYNTAX_SYSTEM, fl, git::GitDiff};
 
-fn editor_text(editor: &ViEditor<'static, 'static>) -> String {
+/// gr08: the text as it goes to disk. The final newline is implicit, as in
+/// the GNOME Text Editor and TextEdit: the buffer never shows the empty line
+/// after it, and a file that has any text always ends with one (the file's
+/// own line ending, LF if it has none).
+pub fn editor_text(editor: &ViEditor<'static, 'static>) -> String {
     editor.with_buffer(|buffer| {
         let mut text = String::new();
+        let mut ending = cosmic_text::LineEnding::Lf;
+        let mut found = false;
         for line in buffer.lines.iter() {
             text.push_str(line.text());
             text.push_str(line.ending().as_str());
+            if !found && line.ending() != cosmic_text::LineEnding::None {
+                ending = line.ending();
+                found = true;
+            }
+        }
+        if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
+            text.push_str(ending.as_str());
         }
         text
     })
+}
+
+/// gr08: `text` without its one final newline (`\n` or `\r\n`), as the
+/// buffer shows it.
+pub fn shown_text(text: &str) -> &str {
+    text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text)
+}
+
+/// gr08: drops the empty line a final newline leaves in the buffer.
+fn hide_final_newline(editor: &mut ViEditor<'static, 'static>) {
+    editor.with_buffer_mut(|buffer| {
+        let n = buffer.lines.len();
+        if n >= 2 && buffer.lines[n - 1].text().is_empty() {
+            buffer.lines.pop();
+            buffer.lines[n - 2].set_ending(cosmic_text::LineEnding::None);
+        }
+    });
+    editor.set_redraw(true);
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -120,6 +151,7 @@ impl EditorTab {
         };
         match editor.load_text(&absolute, self.attrs.clone()) {
             Ok(()) => {
+                hide_final_newline(&mut editor);
                 log::info!("opened {:?}", absolute);
                 self.path_opt = Some(absolute);
             }
@@ -174,7 +206,7 @@ impl EditorTab {
 
                     // Replace everything in the buffer with the content from disk
                     editor.delete_range(cursor_start, cursor_end);
-                    editor.insert_at(cursor_start, &file_content, None);
+                    editor.insert_at(cursor_start, shown_text(&file_content), None);
 
                     // Adjust cursor to closest position
                     let mut cursor = editor.cursor();
